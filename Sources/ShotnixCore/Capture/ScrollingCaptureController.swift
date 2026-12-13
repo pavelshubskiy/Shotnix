@@ -52,7 +52,7 @@ final class ScrollingCaptureController: NSObject {
         selectionWindow = AreaSelectionWindow(mode: .area) { [weak self] rect, screen in
             guard let self else { return }
             self.selectionWindow = nil
-            guard let rect else {
+            guard let rect, let screen else {
                 self.complete(.cancelled)
                 return
             }

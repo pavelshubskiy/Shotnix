@@ -21,6 +21,13 @@ final class CaptureChromeTests: XCTestCase {
 
     // MARK: Quick access stack
 
+    func testPreviewUsesRetinaPixels() async throws {
+        let source = try XCTUnwrap(Self.sampleImage().bestCGImage)
+        let scaled = await QuickAccessWindow.crispPreviewImage(for: source, filling: CGSize(width: 244, height: 150), scale: 2)
+        XCTAssertEqual(scaled?.width, 488)
+        XCTAssertEqual(scaled?.height, 300)
+    }
+
     func testQuickAccessReleasesKeyboardFocusWithoutHiding() throws {
         guard NSScreen.main != nil else { throw XCTSkip("no screen") }
         let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

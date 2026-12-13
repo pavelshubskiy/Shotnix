@@ -97,7 +97,7 @@ final class CaptureEngine {
 
     // MARK: – Area Capture
 
-    func startAreaCapture(historyManager: HistoryManager) async {
+    func startAreaCapture(historyManager: HistoryManager, started: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) async {
         guard PermissionsManager.hasScreenRecordingPermission else {
             PermissionsManager.showPermissionDeniedAlert(); return
         }
@@ -109,7 +109,7 @@ final class CaptureEngine {
             let frozen = self.areaSelectionWindow?.selectedFrozenScreen
             let overlayAnchor = self.areaSelectionWindow?.selectionEndPoint ?? NSEvent.mouseLocation
             self.areaSelectionWindow = nil
-            guard let rect else {
+            guard let rect, let screen else {
                 self.restoreDesktopIconsIfNeeded(hiddenByCapture)
                 return
             }
@@ -120,7 +120,7 @@ final class CaptureEngine {
                 self.restoreDesktopIconsIfNeeded(hiddenByCapture)
             }
         }
-        await areaSelectionWindow?.prepareAndShow(engine: self)
+        await areaSelectionWindow?.prepareAndShow(engine: self, started: started)
     }
 
     // MARK: – Timed Capture
@@ -136,7 +136,7 @@ final class CaptureEngine {
         areaSelectionWindow = AreaSelectionWindow(mode: .area, leadsToAnotherWindow: true) { [weak self] rect, screen in
             guard let self else { return }
             self.areaSelectionWindow = nil
-            guard let rect else { return }
+            guard let rect, let screen else { return }
             self.lastCaptureRect = rect
             let countdown = CountdownWindow(seconds: Settings.timedCaptureDelaySeconds, on: screen, givesFocusBack: true) { [weak self] finished in
                 guard let self else { return }
@@ -170,7 +170,7 @@ final class CaptureEngine {
             let windowID = self.areaSelectionWindow?.selectedWindowID
             let overlayAnchor = self.areaSelectionWindow?.selectionEndPoint ?? NSEvent.mouseLocation
             self.areaSelectionWindow = nil
-            guard let rect else {
+            guard let rect, let screen else {
                 self.restoreDesktopIconsIfNeeded(hiddenByCapture)
                 return
             }
@@ -333,7 +333,7 @@ final class CaptureEngine {
                 guard let self else { return }
                 self.recordingSelectionActive = false
                 self.areaSelectionWindow = nil
-                guard let rect else { return }
+                guard let rect, let screen else { return }
                 self.lastCaptureRect = rect
                 self.beginRecording(rect: rect, on: screen, window: nil)
             }
@@ -710,7 +710,7 @@ final class CaptureEngine {
             guard let self else { return }
             let frozen = self.areaSelectionWindow?.selectedFrozenScreen
             self.areaSelectionWindow = nil
-            guard let rect else {
+            guard let rect, let screen else {
                 self.restoreDesktopIconsIfNeeded(hiddenByCapture)
                 return
             }
@@ -760,7 +760,7 @@ final class CaptureEngine {
             guard let self else { return }
             let frozen = self.areaSelectionWindow?.selectedFrozenScreen
             self.areaSelectionWindow = nil
-            guard let rect else {
+            guard let rect, let screen else {
                 self.restoreDesktopIconsIfNeeded(hiddenByCapture)
                 return
             }
@@ -808,6 +808,7 @@ final class CaptureEngine {
     /// Shared post-capture pipeline: sound, haptic, history, auto-actions,
     /// overlay — and the first successful capture completes onboarding.
     private func finishCapture(image: NSImage, rect: CGRect, type: CaptureType, historyManager: HistoryManager, playSound: Bool = true, on screen: NSScreen? = nil, overlayAnchor: CGPoint) {
+        let started = CFAbsoluteTimeGetCurrent()
         if playSound { playCaptureSound() }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
         let item = historyManager.add(image: image, rect: rect, type: type)
@@ -821,7 +822,7 @@ final class CaptureEngine {
         }
         let card = Settings.afterCaptureShowOverlay
             ? QuickAccessOverlay.show(image: image, historyItem: item, historyManager: historyManager,
-                                      autoSaving: Settings.afterCaptureSaveAutomatically, anchor: overlayAnchor)
+                                      autoSaving: Settings.afterCaptureSaveAutomatically, anchor: overlayAnchor, started: started)
             : nil
         if Settings.afterCaptureSaveAutomatically {
             Self.autoSave(image, on: screen) { url in card?.autoSaveFinished(url) }
@@ -882,7 +883,7 @@ final class CaptureEngine {
     /// The picture of `rect`: cut from the frozen screen when the selection
     /// was made on one, captured now otherwise.
     func image(of rect: CGRect, on screen: NSScreen, frozen: FrozenScreen?, purpose: String) async -> NSImage? {
-        if let cut = frozen?.cut(rect) {
+        if let frozen, let cut = await Task.detached(priority: .userInitiated, operation: { frozen.cut(rect) }).value {
             return Self.nsImage(from: cut.image, logicalSize: cut.logicalSize)
         }
         return await captureRectToImage(rect, on: screen, purpose: purpose)
@@ -955,7 +956,7 @@ final class CaptureEngine {
             // The kept list only changes with the displays, so it's fetched
             // fresh when a content window is up (one opened since must be in
             // the list to be let back in). On-screen windows only: quick.
-            let content = try await ShareableContentStore.content(fresh: !contentWindowIDs.isEmpty, purpose: purpose)
+            let content = try await ShareableContentStore.content(windows: contentWindowIDs.isEmpty ? nil : contentWindowIDs, purpose: purpose)
             // SCDisplay frames are CG-space (top-left origin) while `rect` and
             // `screen` are AppKit-space (bottom-left origin) — the spaces only
             // agree on the primary display, so match by display ID. Geometric

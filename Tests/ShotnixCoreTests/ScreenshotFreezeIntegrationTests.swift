@@ -126,8 +126,9 @@ final class ScreenshotFreezeIntegrationTests: XCTestCase {
         let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let started = CFAbsoluteTimeGetCurrent()
         await selection.prepareAndShow(engine: engine)
-        print("FREEZE: stills of \(NSScreen.screens.count) display(s) in \(Int((CFAbsoluteTimeGetCurrent() - started) * 1000)) ms")
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in true })
+        for _ in 0..<100 where !selection.showsFrozenScreen { try await Task.sleep(nanoseconds: 20_000_000) }
+        print("FREEZE: still in \(Int((CFAbsoluteTimeGetCurrent() - started) * 1000)) ms")
+        XCTAssertEqual(selection.showsFrozenScreen, true)
 
         // The stills were taken before Shotnix came forward, so the screen in
         // them is as it was. Coming forward afterwards still has to work, or

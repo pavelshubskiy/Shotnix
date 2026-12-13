@@ -10,7 +10,8 @@ final class HotkeyManager {
 
         KeyboardShortcuts.onKeyDown(for: .shotnixCaptureArea) { [weak captureEngine, weak historyManager] in
             guard let e = captureEngine, let h = historyManager else { return }
-            Task { await e.startAreaCapture(historyManager: h) }
+            let started = CFAbsoluteTimeGetCurrent()
+            Task { await e.startAreaCapture(historyManager: h, started: started) }
         }
 
         KeyboardShortcuts.onKeyDown(for: .shotnixCaptureWindow) { [weak captureEngine, weak historyManager] in

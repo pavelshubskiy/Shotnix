@@ -2,10 +2,7 @@ import AppKit
 import XCTest
 @testable import ShotnixCore
 
-/// "Freeze the screen while selecting": the stills are taken before the
-/// overlays show, the displays show them, and the shot is cut from the still
-/// of the display it was selected on. The stills here are plain pictures; the
-/// real ones are checked in ScreenshotFreezeIntegrationTests.
+/// One selection on the main screen. Real stills are checked in ScreenshotFreezeIntegrationTests.
 @MainActor
 final class CaptureFreezeTests: XCTestCase {
 
@@ -42,18 +39,14 @@ final class CaptureFreezeTests: XCTestCase {
         return context.makeImage()!
     }
 
-    /// A selection whose stills are `pictures` (by display), each ready
-    /// after `delay`. `asked` counts the stills taken.
-    private func makeSelection(mode: SelectionMode = .area, freezes: Bool, delay: TimeInterval, pictures: [CGImage?]? = nil, onStill: (() -> Void)? = nil) -> AreaSelectionWindow {
+    private func makeSelection(mode: SelectionMode = .area, freezes: Bool, delay: TimeInterval, image: CGImage? = nil, onStill: (() -> Void)? = nil) -> AreaSelectionWindow {
         let selection = AreaSelectionWindow(mode: mode, freezesScreen: freezes) { [weak self] rect, _ in
             self?.completions.append(rect)
         }
-        let screens = NSScreen.screens
-        let stills = pictures ?? screens.map { _ in picture(.systemGreen) }
         selection.stillProvider = { screen in
             onStill?()
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let index = screens.firstIndex(of: screen), stills.indices.contains(index), let image = stills[index] else { return nil }
+            guard let image else { return nil }
             return FrozenScreen(image: image, screenFrame: screen.frame)
         }
         self.selection = selection
@@ -98,9 +91,9 @@ final class CaptureFreezeTests: XCTestCase {
         await selection.prepareAndShow(engine: engine)
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.1, "the overlays don't wait for the stills")
         XCTAssertTrue(selection.isShowingOverlays)
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in false })
+        XCTAssertEqual(selection.showsFrozenScreen, false)
 
-        try await select(on: NSScreen.screens[0])
+        try await select(on: try XCTUnwrap(NSScreen.main))
         XCTAssertEqual(completions.count, 1)
         XCTAssertEqual(completions.first??.size, CGSize(width: 200, height: 150))
         XCTAssertNil(selection.selectedFrozenScreen, "captured live")
@@ -114,32 +107,51 @@ final class CaptureFreezeTests: XCTestCase {
         XCTAssertTrue(selection.isShowingOverlays)
         try await sleep(0.1)
         XCTAssertEqual(asked, 0, "a window is picked on the live screen: no stills at all")
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in false })
+        XCTAssertEqual(selection.showsFrozenScreen, false)
     }
 
     // MARK: Frozen
 
-    func testFrozenTheStillsAreTakenBeforeAnythingShowsAndTheDisplaysShowThem() async throws {
-        let screens = NSScreen.screens
-        let pictures: [CGImage?] = screens.indices.map { picture($0 == 0 ? .systemGreen : .systemBlue) }
-        var overlaysUpWhenAsked: [Bool] = []
-        var selection: AreaSelectionWindow!
-        selection = makeSelection(freezes: true, delay: 0.1, pictures: pictures, onStill: { overlaysUpWhenAsked.append(selection.isShowingOverlays) })
-        XCTAssertFalse(selection.isShowingOverlays)
+    func testOnlyMainScreenIsRequestedBeforeShowing() async throws {
+        let screen = try XCTUnwrap(NSScreen.main)
+        let green = picture(.systemGreen)
+        var requests = 0
+        let selection = makeSelection(freezes: true, delay: 0, image: green) { [weak self] in
+            requests += 1
+            XCTAssertFalse(self?.selection?.isShowingOverlays == true)
+        }
         await selection.prepareAndShow(engine: engine)
-
-        XCTAssertEqual(overlaysUpWhenAsked, screens.map { _ in false }, "every display's still, with nothing of Shotnix's on screen yet")
-        XCTAssertTrue(selection.isShowingOverlays)
-        XCTAssertEqual(selection.showsFrozenScreens, screens.map { _ in true })
-        XCTAssertEqual(overlayViews().count, screens.count)
-
-        let screen = try XCTUnwrap(screens.last)
+        XCTAssertEqual(requests, 1)
+        XCTAssertTrue(selection.showsFrozenScreen)
+        XCTAssertEqual(overlayViews().count, 1)
         try await select(on: screen)
         XCTAssertEqual(completions.count, 1)
         let frozen = try XCTUnwrap(selection.selectedFrozenScreen)
-        XCTAssertTrue(frozen.image === pictures[screens.count - 1], "the still of the display the selection was made on")
+        XCTAssertTrue(frozen.image === green)
         XCTAssertEqual(frozen.screenFrame, screen.frame)
         XCTAssertFalse(selection.isShowingOverlays)
+    }
+
+    func testMissingScreenCompletesOnceWithoutStartingCapture() async {
+        let selection = makeSelection(freezes: true, delay: 0) { XCTFail("No screen") }
+        await selection.prepareAndShow(engine: engine, screen: nil)
+        selection.cancel()
+        XCTAssertFalse(selection.isShowingOverlays)
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertNil(completions.first ?? nil)
+    }
+
+    func testSlowStillDoesNotBlockFirstDrawAndSleepCancels() async throws {
+        let selection = makeSelection(freezes: true, delay: 1, image: picture(.systemGreen))
+        let start = Date()
+        await selection.prepareAndShow(engine: engine)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.35)
+        let view = try XCTUnwrap(overlayViews().first?.view)
+        XCTAssertNil(view.firstDrawStart)
+        XCTAssertFalse(selection.showsFrozenScreen)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertFalse(selection.isShowingOverlays)
+        XCTAssertEqual(completions.count, 1)
     }
 
     func testEscCancelsAFrozenSelection() async throws {
@@ -163,9 +175,9 @@ final class CaptureFreezeTests: XCTestCase {
         XCTAssertGreaterThan(waited, 0.12)
         XCTAssertLessThan(waited, 0.6, "the deadline, not the still")
         XCTAssertTrue(selection.isShowingOverlays)
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in false }, "live until its still is there")
+        XCTAssertEqual(selection.showsFrozenScreen, false, "live until its still is there")
 
-        try await select(on: NSScreen.screens[0])
+        try await select(on: try XCTUnwrap(NSScreen.main))
         XCTAssertEqual(completions.count, 1)
         XCTAssertNil(selection.selectedFrozenScreen, "selected on the live screen, so captured live")
         // The still arriving after the selection is over changes nothing.
@@ -177,26 +189,27 @@ final class CaptureFreezeTests: XCTestCase {
     func testALateStillFreezesItsDisplayWhenItArrives() async throws {
         AreaSelectionWindow.freezeDeadline = 0.1
         let green = picture(.systemGreen)
-        let selection = makeSelection(freezes: true, delay: 0.45, pictures: NSScreen.screens.map { _ in green })
+        let selection = makeSelection(freezes: true, delay: 0.45, image: green)
         await selection.prepareAndShow(engine: engine)
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in false })
+        XCTAssertEqual(selection.showsFrozenScreen, false)
         try await sleep(0.6)
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in true })
-        try await select(on: NSScreen.screens[0])
+        XCTAssertEqual(selection.showsFrozenScreen, true)
+        try await select(on: try XCTUnwrap(NSScreen.main))
         XCTAssertTrue(try XCTUnwrap(selection.selectedFrozenScreen).image === green, "selected on the still, so cut from it")
     }
 
     func testAStillThatFailsLeavesItsDisplayLive() async throws {
-        let selection = makeSelection(freezes: true, delay: 0.05, pictures: NSScreen.screens.map { _ in nil })
+        let selection = makeSelection(freezes: true, delay: 0.05)
         await selection.prepareAndShow(engine: engine)
         XCTAssertTrue(selection.isShowingOverlays)
-        XCTAssertEqual(selection.showsFrozenScreens, NSScreen.screens.map { _ in false })
-        try await select(on: NSScreen.screens[0])
+        XCTAssertEqual(selection.showsFrozenScreen, false)
+        try await select(on: try XCTUnwrap(NSScreen.main))
         XCTAssertEqual(completions.count, 1)
         XCTAssertNil(selection.selectedFrozenScreen)
     }
 
     func testCancellingWhileTheStillsAreTakenShowsNothing() async throws {
+        AreaSelectionWindow.freezeDeadline = 0.5
         let selection = makeSelection(freezes: true, delay: 0.4)
         let showing = Task { @MainActor in await selection.prepareAndShow(engine: engine) }
         try await sleep(0.1)

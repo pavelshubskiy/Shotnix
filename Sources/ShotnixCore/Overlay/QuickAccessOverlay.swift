@@ -10,8 +10,8 @@ final class QuickAccessOverlay {
     /// - Parameter autoSaving: Save automatically is writing this capture;
     ///   the card hears the result through `autoSaveFinished`.
     @discardableResult
-    static func show(image: NSImage, historyItem: HistoryItem, historyManager: HistoryManager, autoSaving: Bool = false, anchor: CGPoint? = nil) -> QuickAccessWindow {
-        let window = QuickAccessWindow(image: image, historyItem: historyItem, historyManager: historyManager, anchor: anchor)
+    static func show(image: NSImage, historyItem: HistoryItem, historyManager: HistoryManager, autoSaving: Bool = false, anchor: CGPoint? = nil, started: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> QuickAccessWindow {
+        let window = QuickAccessWindow(image: image, historyItem: historyItem, historyManager: historyManager, anchor: anchor, started: started)
         window.autoSaveState = autoSaving ? .writing : .none
         window.show()
         return window
@@ -97,8 +97,8 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
 
     private var dismissTimer: Timer?
     private var keyMonitor: Any?
-    private var globalMouseMonitor: Any?
-    private var localMouseMonitor: Any?
+    private static var globalMouseMonitor: Any?
+    private static var localMouseMonitor: Any?
     private var scrollMonitor: Any?
     private let historyItem: HistoryItem
     private let historyManager: HistoryManager
@@ -108,7 +108,7 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
     private var isHovered = false
     private var swipeAccumX: CGFloat = 0
 
-    init(image: NSImage, historyItem: HistoryItem, historyManager: HistoryManager, anchor: CGPoint? = nil) {
+    init(image: NSImage, historyItem: HistoryItem, historyManager: HistoryManager, anchor: CGPoint? = nil, started: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
         self.image = image
         self.historyItem = historyItem
         self.historyManager = historyManager
@@ -130,7 +130,7 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
-        buildContent()
+        buildContent(started: started)
         positionOverlay()
         installEventMonitors()
     }
@@ -177,17 +177,6 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
             return self.handleShortcut(event) ? nil : event
         }
 
-        // Both paths must release focus on exit, even when the pointer crosses
-        // between this app and another app before the next movement event.
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            DispatchQueue.main.async { self?.updatePointerInteraction() }
-        }
-
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
-            self?.updatePointerInteraction()
-            return event
-        }
-
         // Swipe-to-dismiss: trackpad swipe toward nearest screen edge closes overlay
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, !self.isClosing else { return event }
@@ -219,10 +208,28 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
         }
     }
 
+    private static func installPointerMonitors() {
+        guard openWindows.count == 1 else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { _ in
+            updatePointers()
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+            updatePointers()
+            return event
+        }
+    }
+
+    private static func updatePointers() {
+        let point = NSEvent.mouseLocation
+        for window in openWindows { window.updatePointerInteraction(at: point) }
+    }
+
     private func removeEventMonitors() {
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
-        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
-        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
+        if Self.openWindows.isEmpty {
+            if let m = Self.globalMouseMonitor { NSEvent.removeMonitor(m); Self.globalMouseMonitor = nil }
+            if let m = Self.localMouseMonitor { NSEvent.removeMonitor(m); Self.localMouseMonitor = nil }
+        }
         if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
     }
 
@@ -252,12 +259,10 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
     /// pre-scaling on the CPU keeps UI captures (menus, dialogs) crisp.
     /// Preserves the source's RGB color space so ICC-correct captures don't
     /// shift. Falls back to the original image on any failure.
-    private func crispPreviewImage(for source: NSImage, filling size: NSSize) -> NSImage {
-        guard size.width > 1, size.height > 1, let cgImage = source.bestCGImage else { return source }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+    nonisolated static func crispPreviewImage(for cgImage: CGImage, filling size: NSSize, scale: CGFloat) async -> CGImage? {
         let targetWidth = Int((size.width * scale).rounded())
         let targetHeight = Int((size.height * scale).rounded())
-        guard targetWidth > 0, targetHeight > 0 else { return source }
+        guard targetWidth > 0, targetHeight > 0 else { return nil }
         let colorSpace = cgImage.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
             ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let context = CGContext(
@@ -268,7 +273,7 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
             bytesPerRow: 0,
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return source }
+        ) else { return nil }
         context.interpolationQuality = .high
         let fillScale = max(CGFloat(targetWidth) / CGFloat(max(cgImage.width, 1)), CGFloat(targetHeight) / CGFloat(max(cgImage.height, 1)))
         let drawWidth = CGFloat(cgImage.width) * fillScale
@@ -279,11 +284,10 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
             width: drawWidth,
             height: drawHeight
         ))
-        guard let scaled = context.makeImage() else { return source }
-        return NSImage(cgImage: scaled, size: size)
+        return context.makeImage()
     }
 
-    private func buildContent() {
+    private func buildContent(started: CFAbsoluteTime) {
         let container = OverlayContentView(frame: NSRect(origin: .zero, size: frame.size))
         container.wantsLayer = true
         contentView = container
@@ -306,7 +310,16 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
         let thumbFrame = NSRect(x: Self.previewInset, y: Self.toolbarHeight + Self.progressHeight,
                                 width: Self.previewSize.width - 2 * Self.previewInset, height: Self.previewSize.height)
         let thumb = DraggableImageView(frame: thumbFrame)
-        thumb.image = crispPreviewImage(for: image, filling: thumbFrame.size)
+        thumb.firstDrawStart = started
+        thumb.image = image
+        if let source = image.bestCGImage {
+            let scale = NSScreen.main?.backingScaleFactor ?? 2
+            Task { @MainActor [weak thumb] in
+                guard let scaled = await Self.crispPreviewImage(for: source, filling: thumbFrame.size, scale: scale),
+                      let thumb, thumb.window?.isVisible == true else { return }
+                thumb.image = NSImage(cgImage: scaled, size: thumbFrame.size)
+            }
+        }
         thumb.imageScaling = .scaleProportionallyUpOrDown
         thumb.imageAlignment = .alignCenter
         thumb.wantsLayer = true
@@ -435,17 +448,7 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
         layer.add(shrink, forKey: "timeoutProgress")
     }
 
-    /// The pointer's display, the captured display, or the main display.
-    private var captureScreen: NSScreen? {
-        if let anchor, let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) {
-            return screen
-        }
-        if let rect = historyItem.captureRect?.cgRect,
-           let screen = NSScreen.screenContaining(rect: rect) {
-            return screen
-        }
-        return NSScreen.main
-    }
+    private var captureScreen: NSScreen? { NSScreen.main }
 
     // MARK: – Stack layout (multiple captures pile into a column)
 
@@ -464,43 +467,35 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
         return QuickAccessStackLayout.capacity(visibleFrame: screen.visibleFrame, cardHeight: frame.height)
     }
 
-    private var screenKey: CGDirectDisplayID {
-        (captureScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? 0
-    }
-
     /// Slides every open card to its slot: oldest at the bottom anchor,
     /// newer cards on top. Runs when a card leaves — the cards above drop
     /// down into the freed space. (Arrivals don't move anyone: the newcomer
     /// simply lands on top of the pile.)
     private static func relayoutStacks(animated: Bool) {
         let active = openWindows.filter { !$0.isClosing && $0.anchor == nil }
-        let byScreen = Dictionary(grouping: active, by: { $0.screenKey })
-
-        for (_, group) in byScreen {
-            // openWindows is oldest→newest; oldest keeps the bottom anchor.
-            for (index, window) in group.enumerated() {
-                guard let target = window.slotOrigin(index: index),
-                      window.frame.origin != target else { continue }
-                if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    NSAnimationContext.runAnimationGroup({ ctx in
-                        ctx.duration = 0.35
-                        // Fast start, soft landing — the "drop" feel.
-                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                        // NSWindow only animates `frame` — animator().setFrameOrigin
-                        // is silently swallowed (not an animatable key).
-                        window.animator().setFrame(NSRect(origin: target, size: window.frame.size), display: true)
-                    }, completionHandler: {
-                        // A card that moved under (or away from) a stationary
-                        // cursor gets no mouse event — re-evaluate hover so
-                        // its dismiss timer pauses/resumes correctly.
-                        Task { @MainActor in
-                            window.updatePointerInteraction(takeFocus: false)
-                        }
-                    })
-                } else {
-                    window.setFrameOrigin(target)
-                    window.updatePointerInteraction(takeFocus: false)
-                }
+        // openWindows is oldest→newest; oldest keeps the bottom anchor.
+        for (index, window) in active.enumerated() {
+            guard let target = window.slotOrigin(index: index),
+                  window.frame.origin != target else { continue }
+            if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.35
+                    // Fast start, soft landing — the "drop" feel.
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    // NSWindow only animates `frame` — animator().setFrameOrigin
+                    // is silently swallowed (not an animatable key).
+                    window.animator().setFrame(NSRect(origin: target, size: window.frame.size), display: true)
+                }, completionHandler: {
+                    // A card that moved under (or away from) a stationary
+                    // cursor gets no mouse event — re-evaluate hover so
+                    // its dismiss timer pauses/resumes correctly.
+                    Task { @MainActor in
+                        window.updatePointerInteraction(takeFocus: false)
+                    }
+                })
+            } else {
+                window.setFrameOrigin(target)
+                window.updatePointerInteraction(takeFocus: false)
             }
         }
     }
@@ -510,13 +505,10 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
     /// untouched).
     private static func enforceStackLimit() {
         let active = openWindows.filter { !$0.isClosing }
-        let byScreen = Dictionary(grouping: active, by: { $0.screenKey })
-        for (_, group) in byScreen {
-            let capacity = group.last?.stackCapacity ?? QuickAccessStackLayout.maxCards
-            guard group.count > capacity else { continue }
-            for window in group.prefix(group.count - capacity) {
-                window.animatedClose()
-            }
+        let capacity = active.last?.stackCapacity ?? QuickAccessStackLayout.maxCards
+        guard active.count > capacity else { return }
+        for window in active.prefix(active.count - capacity) {
+            window.animatedClose()
         }
     }
 
@@ -525,22 +517,13 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
             setFrameOrigin(QuickAccessPointerLayout.origin(near: anchor, visibleFrame: screen.visibleFrame, cardSize: frame.size))
         } else {
             // The newcomer lands above the existing corner cards.
-            let key = screenKey
-            let slot = Self.openWindows.filter { !$0.isClosing && $0.anchor == nil && $0.screenKey == key }.count
+            let slot = Self.openWindows.filter { !$0.isClosing && $0.anchor == nil }.count
             guard let origin = slotOrigin(index: slot) else { return }
             setFrameOrigin(origin)
         }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        alphaValue = reduceMotion ? 1 : 0
+        alphaValue = 1
         orderFrontRegardless()
         updatePointerInteraction(takeFocus: false)
-
-        guard !reduceMotion else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
-        }
     }
 
     /// Swipe-dismiss: slide overlay off-screen toward the swipe direction
@@ -608,9 +591,9 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
     private func forceCleanup() {
         guard !didCleanup else { return }
         didCleanup = true
+        QuickAccessWindow.openWindows.removeAll { $0 === self }
         removeEventMonitors()
         orderOut(nil)
-        QuickAccessWindow.openWindows.removeAll { $0 === self }
         // Idempotent safety net: close paths relayout at close start, but a
         // window torn down without animating (e.g. app-level cleanup) still
         // frees its slot for the cards above.
@@ -842,6 +825,7 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
             }
         }
         QuickAccessWindow.openWindows.append(self)
+        Self.installPointerMonitors()
         Self.relayoutStacks(animated: true)
         Self.enforceStackLimit()
         // VoiceOver users otherwise get no sign the capture happened.
@@ -857,6 +841,15 @@ final class QuickAccessWindow: NSPanel, ShotnixCommandClosable {
 
 @MainActor
 private final class DraggableImageView: NSImageView, NSDraggingSource {
+
+    var firstDrawStart: CFAbsoluteTime?
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if let firstDrawStart {
+            CapturePerformance.firstDraw("thumbnail", since: firstDrawStart)
+            self.firstDrawStart = nil
+        }
+    }
 
     var dragImage: NSImage?
     /// Supplies the file handed to the drag (see ImageExporter.dragFile).

@@ -19,19 +19,24 @@ final class SharedFetch<Value> {
     private(set) var cached: Value?
     private var inFlight: Task<Value, Error>?
     private var generation = 0
+    private var refreshingWindows: Set<CGWindowID>?
 
     init(_ fetch: @escaping @MainActor () async throws -> Value) {
         self.fetch = fetch
     }
 
-    /// The kept answer, the request under way, or a new one. `fresh` always
-    /// makes a new request (for something that changed since the kept one
-    /// was made), and callers after it wait on that one.
-    func value(fresh: Bool = false) async throws -> (value: Value, source: Source) {
-        if !fresh {
+    /// Only stills with the same set of visible content windows can share
+    /// a refresh. Explicit fresh requests (e.g. recording) stay independent.
+    func value(fresh: Bool = false, windows: Set<CGWindowID>? = nil) async throws -> (value: Value, source: Source) {
+        if let windows, windows == refreshingWindows, let inFlight {
+            return (try await inFlight.value, .joined)
+        }
+        if !fresh && windows == nil {
             if let cached { return (cached, .cache) }
             if let inFlight { return (try await inFlight.value, .joined) }
         }
+        generation &+= 1
+        refreshingWindows = windows
         let generation = self.generation
         let fetch = self.fetch
         // Kept inside the task, so whoever resumes first finds it in place.
@@ -84,6 +89,11 @@ enum ShareableContentStore {
     static func installDisplayChangeObserver() {
         guard !observerInstalled else { return }
         observerInstalled = true
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { invalidate() }
+            }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { invalidate() }
         }
@@ -96,10 +106,10 @@ enum ShareableContentStore {
     /// Displays, apps and on-screen windows: the kept list, the request
     /// under way, or a new one. `fresh` for a window opened since the kept
     /// list was made. `purpose` labels the timing log.
-    static func content(fresh: Bool = false, purpose: String) async throws -> SCShareableContent {
+    static func content(fresh: Bool = false, windows: Set<CGWindowID>? = nil, purpose: String) async throws -> SCShareableContent {
         let started = CFAbsoluteTimeGetCurrent()
         do {
-            let (content, source) = try await onScreen.value(fresh: fresh)
+            let (content, source) = try await onScreen.value(fresh: fresh, windows: windows)
             remember(content)
             switch source {
             case .cache:
@@ -158,6 +168,11 @@ enum ShareableContentStore {
 /// the unified log keeps, so a slow shot can be read back afterwards.
 enum CapturePerformance {
     private static let log = OSLog(subsystem: "com.shotnix.app", category: "CapturePerformance")
+
+    static func firstDraw(_ label: String, since start: CFAbsoluteTime) {
+        os_log("%{public}@ first draw %.1f ms", log: log, type: .default, label,
+               (CFAbsoluteTimeGetCurrent() - start) * 1000)
+    }
 
     static func mark(_ label: String, since start: CFAbsoluteTime) {
         let elapsed = CFAbsoluteTimeGetCurrent() - start

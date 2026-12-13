@@ -10,14 +10,17 @@ enum SelectionMode { case area, window }
 final class AreaSelectionWindow: NSObject {
 
     // Completion: selected rect in screen coordinates (AppKit, bottom-left), or nil if cancelled
-    typealias Completion = (CGRect?, NSScreen) -> Void
+    typealias Completion = (CGRect?, NSScreen?) -> Void
 
     private let mode: SelectionMode
     private let freezesScreen: Bool
     private let completion: Completion
-    private var overlays: [SelectionOverlayWindow] = []
-    /// Each display as it was when the selection began, in `NSScreen.screens`' order.
-    private var stills: [FrozenScreen?] = []
+    private var overlay: SelectionOverlayWindow?
+    private var still: FrozenScreen?
+    private var stillTask: Task<Void, Never>?
+    private var deadlineTask: Task<Void, Never>?
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var screenChanged: NSObjectProtocol?
     private var isOver = false
 
     /// In `.window` mode: the CGWindowID of the clicked window, set just
@@ -31,10 +34,8 @@ final class AreaSelectionWindow: NSObject {
     /// Pointer position in global AppKit coordinates at the moment of capture.
     private(set) var selectionEndPoint: CGPoint?
 
-    /// How long the overlays wait for the stills when the screen freezes. A
-    /// display whose still takes longer (ScreenCaptureKit busy elsewhere)
-    /// freezes when it arrives: the overlay never waits longer than this.
-    static var freezeDeadline: TimeInterval = 0.6
+    /// Give an already warm capture a short head start before activation.
+    static var freezeDeadline: TimeInterval = 0.05
 
     /// Takes a display's still. Tests put their own pictures here.
     var stillProvider: ((NSScreen) async -> FrozenScreen?)?
@@ -53,38 +54,71 @@ final class AreaSelectionWindow: NSObject {
 
     private var keyMonitor: Any?
 
-    /// Whether the displays are shown as stills (for tests).
-    var showsFrozenScreens: [Bool] { overlays.map(\.showsFrozenScreen) }
-    var isShowingOverlays: Bool { !overlays.isEmpty }
+    var showsFrozenScreen: Bool { overlay?.showsFrozenScreen == true }
+    var isShowingOverlays: Bool { overlay != nil }
 
-    func prepareAndShow(engine: CaptureEngine) async {
-        // Before anything of Shotnix's shows: whose keyboard this borrows.
-        CaptureFocus.begin()
-        let screens = NSScreen.screens
-        guard freezesScreen else {
-            showOverlays(on: screens)
+    func prepareAndShow(engine: CaptureEngine, screen: NSScreen? = NSScreen.main,
+                        started: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) async {
+        guard !isOver else { return }
+        guard let screen else {
+            isOver = true
+            completion(nil, nil)
             return
         }
-
-        let provider = stillProvider ?? { screen in await Self.still(of: screen, engine: engine) }
-        stills = Array(repeating: nil, count: screens.count)
-        // Frozen: the stills come first, before Shotnix takes the foreground
-        // or puts anything of its own on screen. They show the screen as it
-        // was at the shortcut: the front window still active, its menu
-        // still open, the video on the frame that was playing.
-        let arrivals = StillArrivals(expected: screens.count)
-        for (index, screen) in screens.enumerated() {
-            Task { @MainActor [weak self] in
-                let still = await provider(screen)
-                self?.stillArrived(still, at: index)
-                arrivals.oneArrived()
+        CaptureFocus.begin()
+        let id = screen.displayID
+        let frame = screen.frame
+        let scale = screen.backingScaleFactor
+        screenChanged = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let current = NSScreen.main, current.displayID == id,
+                      current.frame == frame, current.backingScaleFactor == scale else {
+                    self?.cancel()
+                    return
+                }
             }
         }
-        await arrivals.wait(atMost: Self.freezeDeadline)
-        // Cancelled while the stills were taken.
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenSleeping),
+            name: NSWorkspace.screensDidSleepNotification, object: nil)
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53 else { return event }
+            self.cancel()
+            return nil
+        }
+
+        if freezesScreen {
+            let provider = stillProvider ?? { screen in await Self.still(of: screen, engine: engine) }
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                stillTask = Task { @MainActor [weak self] in
+                    guard !Task.isCancelled else { return }
+                    let result = await provider(screen)
+                    guard let self, !self.isOver else { return }
+                    self.still = result
+                    self.overlay?.showBackdrop(result?.image)
+                    self.endWait()
+                }
+                deadlineTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.freezeDeadline * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.endWait()
+                }
+            }
+        }
         guard !isOver else { return }
-        showOverlays(on: screens)
+        showOverlay(on: screen, started: started)
     }
+
+    private func endWait() {
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        waiting?.resume()
+        waiting = nil
+    }
+
+    @objc private func screenSleeping() { cancel() }
 
     /// A display's still, at its pixel size.
     private static func still(of screen: NSScreen, engine: CaptureEngine) async -> FrozenScreen? {
@@ -95,47 +129,19 @@ final class AreaSelectionWindow: NSObject {
         return FrozenScreen(image: cgImage, screenFrame: frame)
     }
 
-    /// Stores a display's still and freezes its backdrop if the overlay is up.
-    private func stillArrived(_ still: FrozenScreen?, at index: Int) {
-        guard !isOver, stills.indices.contains(index) else { return }
-        stills[index] = still
-        guard overlays.indices.contains(index) else { return }
-        overlays[index].showBackdrop(still?.image)
-    }
-
-    private func showOverlays(on screens: [NSScreen]) {
+    private func showOverlay(on screen: NSScreen, started: CFAbsoluteTime) {
         NSApp.ensureForegroundCapable()
         NSApp.activate(ignoringOtherApps: true)
-
-        for (index, screen) in screens.enumerated() {
-            let still = stills.indices.contains(index) ? stills[index] : nil
-            let overlay = SelectionOverlayWindow(screen: screen, mode: mode, frozenImage: still?.image)
-            overlay.selectionHandler = { [weak self] rect, windowID, endPoint in
-                self?.selectedWindowID = windowID
-                self?.selectionEndPoint = endPoint
-                self?.finish(rect: rect, screen: screen, index: index)
-            }
-            overlay.cancelHandler = { [weak self] in self?.cancel() }
-            // A plain click cancels, unless a selection is being adjusted on
-            // another display: that one stays, like a click beside it would.
-            overlay.clickHandler = { [weak self, weak overlay] in
-                guard let self else { return }
-                guard let adjusting = self.overlays.first(where: { $0 !== overlay && $0.hasAdjustableSelection }) else {
-                    return self.cancel()
-                }
-                adjusting.makeKeyAndOrderFront(nil)
-                adjusting.makeFirstResponder(adjusting.selectionView)
-            }
-            // One selection at a time: starting one on this display drops an
-            // adjustable selection left on another.
-            overlay.selectionBeganHandler = { [weak self, weak overlay] in
-                self?.overlays.filter { $0 !== overlay }.forEach { $0.resetSelection() }
-            }
-            overlay.show()
-            overlays.append(overlay)
+        let window = SelectionOverlayWindow(screen: screen, mode: mode, frozenImage: still?.image)
+        window.selectionHandler = { [weak self] rect, windowID, endPoint in
+            self?.selectedWindowID = windowID
+            self?.selectionEndPoint = endPoint
+            self?.finish(rect: rect, screen: screen)
         }
-
-        guard !overlays.isEmpty else { return }
+        window.cancelHandler = { [weak self] in self?.cancel() }
+        window.clickHandler = window.cancelHandler
+        overlay = window
+        window.show(started: started)
         NSCursor.crosshair.push()
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshIdleCursor),
@@ -148,21 +154,11 @@ final class AreaSelectionWindow: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             self?.focusFirstOverlay()
         }
-
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // A monitor that outlives its selection must never eat Esc.
-            guard let self else { return event }
-            if event.keyCode == 53 { self.cancel(); return nil }
-            return event
-        }
     }
 
     private func focusFirstOverlay() {
-        guard !overlays.isEmpty, let first = overlays.first else { return }
-        guard first.isVisible else { return }
+        guard let first = overlay, first.isVisible else { return }
         defer { refreshIdleCursor() }
-        // A selection being adjusted on another display keeps the keyboard.
-        guard !overlays.contains(where: { $0.isKeyWindow && $0 !== first }) else { return }
         NSApp.activate(ignoringOtherApps: true)
         first.makeKeyAndOrderFront(nil)
         first.makeMain()
@@ -174,15 +170,13 @@ final class AreaSelectionWindow: NSObject {
         let pointer = NSEvent.mouseLocation
         // Activation can restore the previous app's cursor after the initial
         // push. Reapply it without waiting for the pointer to move.
-        guard overlays.contains(where: { $0.isVisible && $0.isIdle && $0.frame.contains(pointer) }) else { return }
+        guard let overlay, overlay.isVisible, overlay.isIdle, overlay.frame.contains(pointer) else { return }
         NSCursor.crosshair.set()
     }
 
-    private func finish(rect: CGRect, screen: NSScreen, index: Int) {
-        // Only a display that is showing its still is captured from it.
-        if freezesScreen, overlays.indices.contains(index), overlays[index].showsFrozenScreen, stills.indices.contains(index) {
-            selectedFrozenScreen = stills[index]
-        }
+    private func finish(rect: CGRect, screen: NSScreen) {
+        guard !isOver else { return }
+        if showsFrozenScreen { selectedFrozenScreen = still }
         tearDown(more: leadsToAnotherWindow)
         if #available(macOS 14.0, *) {
             // SCK captures exclude Shotnix's own windows, so there's no need
@@ -201,57 +195,29 @@ final class AreaSelectionWindow: NSObject {
     }
 
     func cancel() {
+        guard !isOver else { return }
         tearDown(more: false)
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        completion(nil, screen)
+        completion(nil, nil)
     }
 
     private func tearDown(more: Bool) {
         isOver = true
+        stillTask?.cancel()
+        endWait()
+        if let screenChanged { NotificationCenter.default.removeObserver(screenChanged) }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        if !overlays.isEmpty { NSCursor.pop() }
+        if overlay != nil { NSCursor.pop() }
         // Before the overlays go: with them gone and Shotnix still the
         // active app, macOS would bring an editor left open in the
         // background in front of what's being captured.
         CaptureFocus.windowWillClose(more: more)
-        overlays.forEach { $0.orderOut(nil) }
-        overlays.removeAll()
-        stills.removeAll()
+        overlay?.orderOut(nil)
+        overlay = nil
+        still = nil
         // Restore background-only policy
         NSApp.restoreBackgroundOnlyActivationPolicyIfNeeded()
-    }
-}
-
-/// Waits for every display's still, or for a deadline.
-@MainActor
-private final class StillArrivals {
-    private var outstanding: Int
-    private var continuation: CheckedContinuation<Void, Never>?
-
-    init(expected: Int) {
-        outstanding = expected
-    }
-
-    func oneArrived() {
-        outstanding -= 1
-        if outstanding <= 0 { resume() }
-    }
-
-    func wait(atMost seconds: TimeInterval) async {
-        guard outstanding > 0 else { return }
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
-                self.resume()
-            }
-        }
-    }
-
-    private func resume() {
-        continuation?.resume()
-        continuation = nil
     }
 }
 
@@ -263,9 +229,7 @@ private final class SelectionOverlayWindow: NSWindow {
     var selectionHandler: ((CGRect, CGWindowID?, CGPoint?) -> Void)?
     var cancelHandler: (() -> Void)?
     var clickHandler: (() -> Void)?
-    var selectionBeganHandler: (() -> Void)?
 
-    var hasAdjustableSelection: Bool { overlayView.stage == .adjusting }
     var isIdle: Bool { overlayView.stage == .idle }
 
     /// Draws the selection and takes its keys.
@@ -315,15 +279,22 @@ private final class SelectionOverlayWindow: NSWindow {
         }
         overlayView.cancelHandler   = { [weak self] in self?.cancelHandler?() }
         overlayView.clickHandler    = { [weak self] in self?.clickHandler?() }
-        overlayView.selectionBeganHandler = { [weak self] in self?.selectionBeganHandler?() }
     }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
-    func show() {
-        orderFrontRegardless()
+    func show(started: CFAbsoluteTime) {
+        overlayView.firstDrawStart = started
         // Show feedback and register the cursor even before the mouse moves.
         overlayView.primeInitialMouseState()
+        orderFrontRegardless()
+        // NSWindow.displayIfNeeded alone can leave a layer-backed view
+        // undrawn until a later transaction, even though the window is visible.
+        if overlayView.firstDrawStart != nil {
+            overlayView.needsDisplay = true
+            overlayView.displayIfNeeded()
+            overlayView.layer?.displayIfNeeded()
+        }
         invalidateCursorRects(for: overlayView)
     }
 
@@ -336,9 +307,6 @@ private final class SelectionOverlayWindow: NSWindow {
         CATransaction.commit()
     }
 
-    func resetSelection() {
-        overlayView.resetSelection()
-    }
 }
 
 // MARK: – Overlay NSView
@@ -491,7 +459,14 @@ final class SelectionOverlayView: NSView {
 
     // MARK: – Drawing
 
+    var firstDrawStart: CFAbsoluteTime?
     override func draw(_ dirtyRect: NSRect) {
+        defer {
+            if let firstDrawStart {
+                CapturePerformance.firstDraw("selection", since: firstDrawStart)
+                self.firstDrawStart = nil
+            }
+        }
         if mode == .window {
             // Window mode: dimmed background with cut-out for highlighted window
             NSColor.black.withAlphaComponent(0.4).setFill()

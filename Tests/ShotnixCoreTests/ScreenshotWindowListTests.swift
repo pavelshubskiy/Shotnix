@@ -40,6 +40,34 @@ final class ScreenshotWindowListTests: XCTestCase {
 
     // MARK: One request, shared and kept
 
+    func testOlderResponseCannotOverwriteANewerRefresh() async throws {
+        var delayed: CheckedContinuation<Int, Never>?
+        var calls = 0
+        let fetch = SharedFetch<Int> {
+            calls += 1
+            if calls == 1 { return await withCheckedContinuation { delayed = $0 } }
+            return calls
+        }
+        let older = Task { try await fetch.value(windows: [1]) }
+        while delayed == nil { await Task.yield() }
+        let newer = try await fetch.value(windows: [2])
+        delayed?.resume(returning: 1)
+        let old = try await older.value
+        XCTAssertEqual(old.value, 1)
+        XCTAssertEqual(newer.value, 2)
+        XCTAssertEqual(fetch.cached, 2)
+    }
+
+    func testMatchingWindowRefreshesShareOneRequest() async throws {
+        let counter = Counter()
+        let fetch = slowFetch(counter)
+        async let a = fetch.value(windows: [1, 2])
+        async let b = fetch.value(windows: [2, 1])
+        let results = try await [a, b]
+        XCTAssertEqual(results.filter { $0.source == .joined }.count, 1)
+        XCTAssertEqual(counter.runs, 1)
+    }
+
     func testEveryoneWaitingTogetherSharesOneRequest() async throws {
         let counter = Counter()
         let fetch = slowFetch(counter)

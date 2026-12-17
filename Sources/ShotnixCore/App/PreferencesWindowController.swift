@@ -911,7 +911,7 @@ struct AboutSettingsView: View {
                     .accessibilityHidden(true)
             }
 
-            Text(verbatim: "Shotnix fork") // l10n-ignore: app name
+            Text(verbatim: L10n.appName) // l10n-ignore: app name
                 .font(.system(size: 30, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
 

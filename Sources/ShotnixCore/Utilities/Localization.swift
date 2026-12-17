@@ -7,6 +7,8 @@ import Foundation
 /// .lproj folders. macOS picks the language: the Mac's own, or the one set for
 /// Shotnix in System Settings → General → Language & Region.
 enum L10n {
+    static let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Shotnix"
+
     /// Languages Shotnix is translated into, besides English.
     static let translations = ["de", "fr", "zh-Hans", "ru", "uk", "ja"]
 

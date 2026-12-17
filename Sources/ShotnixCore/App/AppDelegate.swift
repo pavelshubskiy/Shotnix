@@ -320,10 +320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupMainMenu() {
         // The app menu's title is always the app's name.
-        let mainMenu = NSMenu(title: "Shotnix") // l10n-ignore
+        let mainMenu = NSMenu(title: L10n.appName) // l10n-ignore
 
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "Shotnix") // l10n-ignore
+        let appMenu = NSMenu(title: L10n.appName) // l10n-ignore
         let preferencesItem = NSMenuItem(title: L("Settings…"), action: #selector(openPreferences), keyEquivalent: ",")
         preferencesItem.target = self
         appMenu.addItem(preferencesItem)
@@ -402,7 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.isVisible = Settings.showMenuBarIcon
         guard let button = statusItem.button else { return }
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium, scale: .medium)
-        let icon = NSImage(systemSymbolName: "crop", accessibilityDescription: "Shotnix")?
+        let icon = NSImage(systemSymbolName: "crop", accessibilityDescription: L10n.appName)?
             .withSymbolConfiguration(config)
         icon?.isTemplate = true
         idleStatusIcon = icon

@@ -252,7 +252,7 @@ struct ShotnixCommandCenterView: View {
                 Image(systemName: "crop")
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
-                Text(verbatim: "Shotnix")
+                Text(verbatim: L10n.appName)
                     .font(.system(size: 16, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()

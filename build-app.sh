@@ -23,7 +23,7 @@ REQUIRE_SPARKLE_KEY="${SHOTNIX_REQUIRE_SPARKLE_KEY:-false}"
 
 cd "$SCRIPT_DIR"
 if [ "$LOCAL_FORK" = true ]; then
-    FORK_NAME="Shotnix Fork"
+    FORK_NAME="Shubnix"
     FORK_ID="ru.shubskiy.shotnix.fork"
     SIGN_IDENTITY="Shotnix Fork Local Code Signing"
     TIMESTAMP_MODE=false
@@ -109,6 +109,10 @@ while IFS= read -r bundle; do
     fi
     ditto "$bundle" "$APP_BUNDLE/Contents/Resources/$bundle_name"
 done < <(find "$RESOURCE_BUILD_DIR" -maxdepth 1 -type d -name "*.bundle" -print)
+
+if [ "$LOCAL_FORK" = true ]; then
+    python3 scripts/brand-local-fork.py "$APP_BUNDLE"
+fi
 
 SPARKLE_FRAMEWORK="$BUILD_DIR/Sparkle.framework"
 if [ ! -d "$SPARKLE_FRAMEWORK" ]; then

@@ -37,6 +37,24 @@ final class CaptureSelectionTests: XCTestCase {
         view = nil
     }
 
+    func testStationaryPointerReceivesCursorUpdatesOnlyUntilSelectionBegins() throws {
+        func tracksCursor() -> Bool {
+            view.trackingAreas.contains { $0.options.contains(.cursorUpdate) }
+        }
+        XCTAssertTrue(tracksCursor())
+        let event = try XCTUnwrap(NSEvent.enterExitEvent(with: .cursorUpdate, location: CGPoint(x: 10, y: 10),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, trackingNumber: 0, userData: nil))
+        NSCursor.arrow.push()
+        defer { NSCursor.pop() }
+        view.cursorUpdate(with: event)
+        XCTAssertEqual(NSCursor.current, NSCursor.crosshair)
+        enterAdjustStage(CGRect(x: 50, y: 50, width: 150, height: 100))
+        XCTAssertFalse(tracksCursor(), "resize and move cursors take precedence")
+        view.resetSelection()
+        XCTAssertTrue(tracksCursor())
+    }
+
     func testReleaseCapturesRightAwayByDefault() {
         drag(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 300, y: 250))
         XCTAssertEqual(captured.count, 1)

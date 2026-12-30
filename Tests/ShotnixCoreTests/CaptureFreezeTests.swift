@@ -57,6 +57,14 @@ final class CaptureFreezeTests: XCTestCase {
         try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
+    private func waitForStill(_ selection: AreaSelectionWindow) async throws {
+        for _ in 0..<100 {
+            if selection.showsFrozenScreen { return }
+            try await sleep(0.02)
+        }
+        XCTFail("the still never arrived")
+    }
+
     /// The selection views now on screen, by display.
     private func overlayViews() -> [(view: SelectionOverlayView, screen: NSScreen)] {
         NSApp.windows.filter(\.isVisible).compactMap { window in
@@ -112,15 +120,16 @@ final class CaptureFreezeTests: XCTestCase {
 
     // MARK: Frozen
 
-    func testOnlyMainScreenIsRequestedBeforeShowing() async throws {
+    func testOnlyMainScreenIsRequestedOnceTheOverlayIsReady() async throws {
         let screen = try XCTUnwrap(NSScreen.main)
         let green = picture(.systemGreen)
         var requests = 0
         let selection = makeSelection(freezes: true, delay: 0, image: green) { [weak self] in
             requests += 1
-            XCTAssertFalse(self?.selection?.isShowingOverlays == true)
+            XCTAssertTrue(self?.selection?.isShowingOverlays == true)
         }
         await selection.prepareAndShow(engine: engine)
+        try await waitForStill(selection)
         XCTAssertEqual(requests, 1)
         XCTAssertTrue(selection.showsFrozenScreen)
         XCTAssertEqual(overlayViews().count, 1)
@@ -167,13 +176,12 @@ final class CaptureFreezeTests: XCTestCase {
     }
 
     func testAStillThatTakesTooLongDoesNotHoldTheOverlay() async throws {
-        AreaSelectionWindow.freezeDeadline = 0.15
+        AreaSelectionWindow.freezeDeadline = 0.5
         let selection = makeSelection(freezes: true, delay: 1.2)
         let started = Date()
         await selection.prepareAndShow(engine: engine)
         let waited = Date().timeIntervalSince(started)
-        XCTAssertGreaterThan(waited, 0.12)
-        XCTAssertLessThan(waited, 0.6, "the deadline, not the still")
+        XCTAssertLessThan(waited, 0.35, "the first drag must not wait for the focus deadline")
         XCTAssertTrue(selection.isShowingOverlays)
         XCTAssertEqual(selection.showsFrozenScreen, false, "live until its still is there")
 
@@ -192,7 +200,7 @@ final class CaptureFreezeTests: XCTestCase {
         let selection = makeSelection(freezes: true, delay: 0.45, image: green)
         await selection.prepareAndShow(engine: engine)
         XCTAssertEqual(selection.showsFrozenScreen, false)
-        try await sleep(0.6)
+        try await waitForStill(selection)
         XCTAssertEqual(selection.showsFrozenScreen, true)
         try await select(on: try XCTUnwrap(NSScreen.main))
         XCTAssertTrue(try XCTUnwrap(selection.selectedFrozenScreen).image === green, "selected on the still, so cut from it")
@@ -208,20 +216,34 @@ final class CaptureFreezeTests: XCTestCase {
         XCTAssertNil(selection.selectedFrozenScreen)
     }
 
-    func testCancellingWhileTheStillsAreTakenShowsNothing() async throws {
-        AreaSelectionWindow.freezeDeadline = 0.5
-        let selection = makeSelection(freezes: true, delay: 0.4)
-        let showing = Task { @MainActor in await selection.prepareAndShow(engine: engine) }
-        try await sleep(0.1)
-        XCTAssertFalse(selection.isShowingOverlays)
+    func testCancellingWhileTheStillIsTakenDoesNotRestoreTheOverlay() async throws {
+        AreaSelectionWindow.freezeDeadline = 0.25
+        let selection = makeSelection(freezes: true, delay: 0.2, image: picture(.systemGreen))
+        await selection.prepareAndShow(engine: engine)
+        try await sleep(0.05)
+        XCTAssertTrue(selection.isShowingOverlays)
         selection.cancel()
         XCTAssertEqual(completions.count, 1)
         XCTAssertNil(completions.first ?? nil)
-        await showing.value
-        XCTAssertFalse(selection.isShowingOverlays, "the stills arriving afterwards bring up no overlays")
-        try await sleep(0.2)
+        try await sleep(0.3)
+        XCTAssertFalse(selection.isShowingOverlays)
         XCTAssertTrue(overlayViews().isEmpty)
         XCTAssertEqual(completions.count, 1, "told once")
+    }
+
+    func testLiveBackdropIsHitTestableWithoutPaintingTheWholeSelectionView() async throws {
+        let selection = makeSelection(freezes: false, delay: 0)
+        await selection.prepareAndShow(engine: engine)
+        let view = try XCTUnwrap(overlayViews().first?.view)
+        let backdrop = try XCTUnwrap(view.superview?.subviews.first)
+        XCTAssertFalse(backdrop.isHidden)
+        let alpha = try XCTUnwrap(backdrop.layer?.backgroundColor?.alpha)
+        XCTAssertGreaterThanOrEqual(alpha, 1.0 / 255.0)
+        XCTAssertLessThan(alpha, 0.01)
+        let patch = CGRect(x: 4, y: 4, width: 10, height: 10)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: patch))
+        view.cacheDisplay(in: patch, to: bitmap)
+        XCTAssertEqual(bitmap.colorAt(x: 5, y: 5)?.alphaComponent, 0)
     }
 
     // MARK: The setting

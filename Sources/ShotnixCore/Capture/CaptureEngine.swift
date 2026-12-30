@@ -973,6 +973,11 @@ final class CaptureEngine {
                 let exceptedWindows = ownWindows.filter { contentWindowIDs.contains($0.windowID) }
                 filter = SCContentFilter(display: display, excludingApplications: [ownApp], exceptingWindows: exceptedWindows)
             } else {
+                // A cached list can predate the now-visible selection overlay.
+                // Without a process filter, never bake missing chrome into the still.
+                if !Self.ownChromeWindowNumbers().isSubset(of: ownWindows.map(\.windowID)) {
+                    return fallbackCapture(rect: rect)
+                }
                 filter = SCContentFilter(display: display, excludingWindows: ownWindows.filter { !contentWindowIDs.contains($0.windowID) })
             }
             let geometry = Self.stillGeometry(rect: rect, screenFrame: screen.frame, scale: CGFloat(filter.pointPixelScale))
@@ -991,7 +996,9 @@ final class CaptureEngine {
             let shotStarted = CFAbsoluteTimeGetCurrent()
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             CapturePerformance.mark("\(purpose): captureImage \(geometry.pixelWidth)x\(geometry.pixelHeight) px", since: shotStarted)
-            if Self.isEffectivelyBlack(cgImage) {
+            // Sampling even a tiny bitmap can color-convert the entire display.
+            let black = await Task.detached(priority: .userInitiated) { Self.isEffectivelyBlack(cgImage) }.value
+            if black {
                 // Diagnostic breadcrumb: a black frame here either means the
                 // content really is black or SCScreenshotManager glitched —
                 // the stream retry rescues the latter at ~0.5-1.5s cost.

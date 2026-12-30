@@ -19,7 +19,6 @@ final class AreaSelectionWindow: NSObject {
     private var still: FrozenScreen?
     private var stillTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
-    private var waiting: CheckedContinuation<Void, Never>?
     private var screenChanged: NSObjectProtocol?
     private var isOver = false
 
@@ -34,7 +33,7 @@ final class AreaSelectionWindow: NSObject {
     /// Pointer position in global AppKit coordinates at the moment of capture.
     private(set) var selectionEndPoint: CGPoint?
 
-    /// Give an already warm capture a short head start before activation.
+    /// Delay only keyboard focus so activation need not dismiss an open menu before the still.
     static var freezeDeadline: TimeInterval = 0.05
 
     /// Takes a display's still. Tests put their own pictures here.
@@ -88,34 +87,47 @@ final class AreaSelectionWindow: NSObject {
             return nil
         }
 
-        if freezesScreen {
-            let provider = stillProvider ?? { screen in await Self.still(of: screen, engine: engine) }
-            await withCheckedContinuation { continuation in
-                waiting = continuation
-                stillTask = Task { @MainActor [weak self] in
-                    guard !Task.isCancelled else { return }
-                    let result = await provider(screen)
-                    guard let self, !self.isOver else { return }
-                    self.still = result
-                    self.overlay?.showBackdrop(result?.image)
-                    self.endWait()
-                }
-                deadlineTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(Self.freezeDeadline * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
-                    self?.endWait()
-                }
-            }
-        }
-        guard !isOver else { return }
+        // A live overlay can take the first drag while ScreenCaptureKit wakes up.
+        // Check for a menu in parallel with window creation. Activation closes it.
+        let menu = freezesScreen && !NSApp.isActive
+            ? Task.detached(priority: .userInitiated) { Self.hasOpenMenu() }
+            : nil
         showOverlay(on: screen, started: started)
+        guard freezesScreen else {
+            activateOverlay()
+            return
+        }
+
+        let provider = stillProvider ?? { screen in await Self.still(of: screen, engine: engine) }
+        if let menu {
+            deadlineTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.freezeDeadline * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.activateOverlay()
+            }
+            Task { @MainActor [weak self] in
+                guard !(await menu.value), self?.deadlineTask != nil else { return }
+                self?.activateOverlay()
+            }
+        } else {
+            activateOverlay()
+        }
+        stillTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = await provider(screen)
+            guard let self, !self.isOver else { return }
+            self.still = result
+            self.overlay?.showBackdrop(result?.image)
+            if self.deadlineTask != nil { self.activateOverlay() }
+            self.refreshIdleCursor()
+        }
     }
 
-    private func endWait() {
-        deadlineTask?.cancel()
-        deadlineTask = nil
-        waiting?.resume()
-        waiting = nil
+    nonisolated private static func hasOpenMenu() -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]] else { return true }
+        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        return windows.contains { ($0[kCGWindowLayer as String] as? Int) == menuLevel }
     }
 
     @objc private func screenSleeping() { cancel() }
@@ -131,8 +143,7 @@ final class AreaSelectionWindow: NSObject {
 
     private func showOverlay(on screen: NSScreen, started: CFAbsoluteTime) {
         NSApp.ensureForegroundCapable()
-        NSApp.activate(ignoringOtherApps: true)
-        let window = SelectionOverlayWindow(screen: screen, mode: mode, frozenImage: still?.image)
+        let window = SelectionOverlayWindow(screen: screen, mode: mode)
         window.selectionHandler = { [weak self] rect, windowID, endPoint in
             self?.selectedWindowID = windowID
             self?.selectionEndPoint = endPoint
@@ -141,28 +152,46 @@ final class AreaSelectionWindow: NSObject {
         window.cancelHandler = { [weak self] in self?.cancel() }
         window.clickHandler = window.cancelHandler
         overlay = window
-        window.show(started: started)
         NSCursor.crosshair.push()
+        window.show(started: started)
         NotificationCenter.default.addObserver(
             self, selector: #selector(refreshIdleCursor),
             name: NSApplication.didBecomeActiveNotification, object: NSApp
         )
-        focusFirstOverlay()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.focusFirstOverlay()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.focusFirstOverlay()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshIdleCursor),
+            name: NSWindow.didBecomeKeyNotification, object: window
+        )
+    }
+
+    private func activateOverlay() {
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        focusOverlay()
+        // The previous app may restore its cursor as it resigns, even AFTER
+        // didBecomeActive. Cover the short handoff, never the whole selection.
+        Task { @MainActor [weak self] in
+            for tick in 1...15 {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                guard let self, self.overlay?.isIdle == true else { return }
+                if tick == 5 || tick == 15 {
+                    self.focusOverlay()
+                } else {
+                    self.refreshIdleCursor()
+                }
+            }
         }
     }
 
-    private func focusFirstOverlay() {
+    private func focusOverlay() {
         guard let first = overlay, first.isVisible else { return }
         defer { refreshIdleCursor() }
-        NSApp.activate(ignoringOtherApps: true)
-        first.makeKeyAndOrderFront(nil)
-        first.makeMain()
-        first.makeFirstResponder(first.selectionView)
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        if !first.isKeyWindow {
+            first.makeKeyAndOrderFront(nil)
+            first.makeMain()
+        }
+        if first.firstResponder !== first.selectionView { first.makeFirstResponder(first.selectionView) }
     }
 
     @objc private func refreshIdleCursor() {
@@ -203,11 +232,12 @@ final class AreaSelectionWindow: NSObject {
     private func tearDown(more: Bool) {
         isOver = true
         stillTask?.cancel()
-        endWait()
+        deadlineTask?.cancel()
+        deadlineTask = nil
         if let screenChanged { NotificationCenter.default.removeObserver(screenChanged) }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
-        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        NotificationCenter.default.removeObserver(self)
         if overlay != nil { NSCursor.pop() }
         // Before the overlays go: with them gone and Shotnix still the
         // active app, macOS would bring an editor left open in the
@@ -235,7 +265,7 @@ private final class SelectionOverlayWindow: NSWindow {
     /// Draws the selection and takes its keys.
     var selectionView: NSView { overlayView }
     /// Whether this display is showing its still instead of the live screen.
-    var showsFrozenScreen: Bool { !backdrop.isHidden }
+    var showsFrozenScreen: Bool { backdrop.layer?.contents != nil }
 
     private let overlayView: SelectionOverlayView
     /// The display's still, under the selection, when the screen is frozen.
@@ -243,7 +273,7 @@ private final class SelectionOverlayWindow: NSWindow {
     private let targetScreen: NSScreen
     private let mode: SelectionMode
 
-    init(screen: NSScreen, mode: SelectionMode, frozenImage: CGImage?) {
+    init(screen: NSScreen, mode: SelectionMode) {
         self.targetScreen = screen
         self.mode = mode
         self.overlayView = SelectionOverlayView(mode: mode)
@@ -266,14 +296,17 @@ private final class SelectionOverlayWindow: NSWindow {
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
         // The still is the display's own pixels: it fills the display one for one.
+        // Keep the live window hit-testable with one alpha step. A full-screen
+        // translucent fill in draw(_:) can stall the first Core Graphics commit.
+        if mode == .area {
+            backdrop.layer?.backgroundColor = CGColor(gray: 0, alpha: 1.0 / 255.0)
+        }
         backdrop.layer?.contentsGravity = .resize
-        backdrop.isHidden = true
         container.addSubview(backdrop)
         overlayView.frame = container.bounds
         overlayView.autoresizingMask = [.width, .height]
         container.addSubview(overlayView)
         contentView = container
-        showBackdrop(frozenImage)
         overlayView.selectionHandler = { [weak self] rect, windowID, endPoint in
             self?.selectionHandler?(rect, windowID, endPoint)
         }
@@ -302,8 +335,9 @@ private final class SelectionOverlayWindow: NSWindow {
         guard let image else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Toggling a view's visibility also rebuilds AppKit's cursor tracking.
+        // Change just the layer contents under the stationary pointer.
         backdrop.layer?.contents = image
-        backdrop.isHidden = false
         CATransaction.commit()
     }
 
@@ -343,7 +377,11 @@ final class SelectionOverlayView: NSView {
     var captureImmediately = Settings.captureImmediatelyAfterSelecting
 
     private let mode: SelectionMode
-    private(set) var stage: Stage = .idle
+    private(set) var stage: Stage = .idle {
+        didSet {
+            if (oldValue == .idle) != (stage == .idle) { updateTrackingArea() }
+        }
+    }
     private var startPoint: NSPoint?
     private(set) var currentRect: NSRect = .zero
 
@@ -410,11 +448,10 @@ final class SelectionOverlayView: NSView {
         setNeedsDisplay(bounds)
     }
 
-    /// AppKit keeps the pointer a crosshair over the overlay even while the
-    /// mouse hasn't moved yet — a pushed NSCursor alone gets overridden by
-    /// whatever cursor rect was active when the overlay appeared.
+    /// During selection, the most specific cursor rect wins over the crosshair.
     override func resetCursorRects() {
         super.resetCursorRects()
+        guard stage != .idle else { return }
         addCursorRect(bounds, cursor: .crosshair)
         guard stage == .adjusting else { return }
         addCursorRect(currentRect, cursor: .openHand)
@@ -448,9 +485,13 @@ final class SelectionOverlayView: NSView {
 
     private func updateTrackingArea() {
         if let old = trackingArea { removeTrackingArea(old) }
+        // AppKit can reset a stationary pointer when the window becomes key.
+        // Own cursor updates until the drag starts, then let the handle rects take over.
+        var options: NSTrackingArea.Options = [.activeAlways, .mouseMoved, .mouseEnteredAndExited]
+        if stage == .idle { options.insert(.cursorUpdate) }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited],
+            options: options,
             owner: self
         )
         addTrackingArea(area)
@@ -502,10 +543,6 @@ final class SelectionOverlayView: NSView {
             }
             drawDimensionLabel(near: currentRect)
         } else if mode == .area {
-            // Area mode, pre-drag: near-invisible tint so macOS hit-tests this
-            // region and delivers mouseDown. Fully clear windows pass clicks through.
-            NSColor.black.withAlphaComponent(0.001).setFill()
-            NSBezierPath.fill(bounds)
             if let pos = mousePosition {
                 drawCoordinateLabel(at: pos)
             }
@@ -852,6 +889,11 @@ final class SelectionOverlayView: NSView {
         guard stage == .adjusting, currentRect.width >= Self.minimumSize, currentRect.height >= Self.minimumSize else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         selectionHandler?(convertToScreen(currentRect), nil, endPoint)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard stage == .idle else { return super.cursorUpdate(with: event) }
+        NSCursor.crosshair.set()
     }
 
     override func mouseMoved(with event: NSEvent) {
